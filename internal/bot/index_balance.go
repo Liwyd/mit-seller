@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/Liwyd/mit-seller/internal/db"
@@ -8,8 +9,29 @@ import (
 	"github.com/Liwyd/mit-seller/internal/tg"
 )
 
-// purchaseTag is the Payment_report.invoice value that ties a receipt to the
-// unpaid invoice it is meant to deliver; "0|0" means a plain top-up.
+// The Payment_report.invoice tags. "0|0" is a plain top-up; the others tie a
+// receipt to what the customer was paying for when the wallet was short.
+const (
+	tagPurchase    = "getconfigafterpay"
+	tagRenew       = "renew"
+	tagExtraVolume = "extravol"
+
+	// Processing_value_tow while a payment for one of those is pending.
+	// getconfigafterpay is the same word as its tag; the other two are not.
+	stateRenew       = "renewafterpay"
+	stateExtraVolume = "extravolafterpay"
+
+	// the width of Payment_report.invoice; a longer tag would fail the INSERT
+	// and the receipt would never be recorded
+	invoiceTagMax = 300
+
+	// the most extra volume a tag will carry, in GB. Beyond it the payment is a
+	// plain top-up; nothing is lost, the customer buys the volume from the wallet.
+	extraVolumeTagMaxGB = 1000000
+)
+
+// paymentTag is the Payment_report.invoice value that ties a receipt to what
+// it is meant to deliver; "0|0" means a plain top-up.
 //
 // Processing_value_one cannot be taken on trust. It carries the product code
 // while a product button is being handled (prodcutservices_) and again the
@@ -20,20 +42,94 @@ import (
 // among unpaid invoices, finds nothing, and returns without moving either the
 // money or the service — while the customer has already paid.
 //
-// The lookup below is exactly the one DirectPayment will make on delivery, so
-// a tag that is written here is always a tag that can be honoured.
-func purchaseTag(d *db.DB, user db.Row, idUser, name string) string {
-	if user.S("Processing_value_tow") != "getconfigafterpay" || name == "" {
+// The lookups below are exactly the ones DirectPayment will make on delivery,
+// so a tag that is written here is always a tag that can be honoured:
+//
+//	getconfigafterpay|<service>        an unpaid invoice of the buyer
+//	renew|<service>|<product code>     a service of the buyer and a product of its location
+//	extravol|<service>|<GB>            a service of the buyer and a positive whole number of GB
+//
+// A renewal or extra-volume state is two values in one, "<service>|<code or
+// GB>", written by confirmRenew / confirmExtraVolume when the wallet is short.
+func paymentTag(d *db.DB, user db.Row, idUser string) string {
+	name := user.S("Processing_value_one")
+	switch user.S("Processing_value_tow") {
+	case tagPurchase:
+		if name == "" {
+			return "0|0"
+		}
+		if d.One("SELECT * FROM invoice WHERE username = ? AND id_user = ? AND Status = 'unpaid' LIMIT 1", name, idUser) == nil {
+			return "0|0"
+		}
+		return tagPurchase + "|" + name
+	case stateRenew:
+		svc, code, ok := pendingPair(name)
+		if !ok {
+			return "0|0"
+		}
+		inv := ownedService(d, svc, idUser)
+		if inv == nil || renewalProduct(d, inv, code) == nil {
+			return "0|0"
+		}
+		return fitTag(tagRenew + "|" + svc + "|" + code)
+	case stateExtraVolume:
+		svc, gb, ok := pendingPair(name)
+		if !ok {
+			return "0|0"
+		}
+		if _, ok := wholeGB(gb); !ok {
+			return "0|0"
+		}
+		if ownedService(d, svc, idUser) == nil {
+			return "0|0"
+		}
+		return fitTag(tagExtraVolume + "|" + svc + "|" + gb)
+	}
+	return "0|0"
+}
+
+// pendingPair splits a "<service>|<code or GB>" state. A service name that
+// itself contains "|" cannot be told apart from the code, so it is refused.
+func pendingPair(v string) (first, second string, ok bool) {
+	parts := strings.Split(v, "|")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+// wholeGB reads the GB of an extra-volume tag: ASCII digits only, written the
+// way strconv writes them, and between 1 and extraVolumeTagMaxGB.
+func wholeGB(s string) (float64, bool) {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 1 || n > extraVolumeTagMaxGB || strconv.FormatInt(n, 10) != s {
+		return 0, false
+	}
+	return float64(n), true
+}
+
+func fitTag(tag string) string {
+	if len(tag) > invoiceTagMax {
 		return "0|0"
 	}
-	if d.One("SELECT * FROM invoice WHERE username = ? AND id_user = ? AND Status = 'unpaid' LIMIT 1", name, idUser) == nil {
-		return "0|0"
-	}
-	return "getconfigafterpay|" + name
+	return tag
+}
+
+// ownedService is the invoice of a service that belongs to idUser and can
+// still be renewed or topped up: not a purchase waiting for payment (no panel
+// user exists yet) and not one the customer removed.
+func ownedService(d *db.DB, svc, idUser string) db.Row {
+	return d.One("SELECT * FROM invoice WHERE username = ? AND id_user = ? AND (Status IS NULL OR Status NOT IN ('unpaid', 'removebyuser')) LIMIT 1", svc, idUser)
+}
+
+// renewalProduct is the product a renewal of inv's service buys: one sold at
+// the service's location (or everywhere) under that code.
+func renewalProduct(d *db.DB, inv db.Row, code string) db.Row {
+	return d.One("SELECT * FROM product WHERE (Location = ? OR location = '/all') AND code_product = ? LIMIT 1", inv.S("Service_location"), code)
 }
 
 func (c *Ctx) invoiceTag() string {
-	return purchaseTag(c.db(), c.user, c.fromID, c.user.S("Processing_value_one"))
+	return paymentTag(c.db(), c.user, c.fromID)
 }
 
 func (c *Ctx) insertPayment(order, method, status string) {

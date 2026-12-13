@@ -2,6 +2,8 @@ package bot
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 
 	"github.com/Liwyd/mit-seller/internal/db"
@@ -355,9 +357,68 @@ func (c *Ctx) serviceActions() bool {
 	return false
 }
 
+// Why a renewal or an extra-volume purchase did not happen. All of them leave
+// the buyer's money where it was: errWalletShort means nothing was taken, and a
+// panelRefusal means what was taken has been given back.
+var (
+	errWalletShort = errors.New("موجودی کیف پول برای قیمت فعلی کافی نیست")
+	errServiceGone = errors.New("سرویس مشتری پیدا نشد")
+	errPanelGone   = errors.New("پنل سرویس پیدا نشد")
+	errProductGone = errors.New("محصول تمدید پیدا نشد")
+	errBadVolume   = errors.New("حجم درخواستی معتبر نیست")
+)
+
+// panelRefusal is the panel saying no after the price was taken. detail is
+// what it said, and says so when the price could not be given back either.
+type panelRefusal struct{ detail string }
+
+func (e *panelRefusal) Error() string { return e.detail }
+
+// debitWallet takes amount from a customer's balance in one statement that only
+// succeeds while the balance covers it, so two purchases running together
+// cannot both spend the same money. errWalletShort means nothing was taken.
+func (b *Bot) debitWallet(uid string, amount float64) error {
+	if amount <= 0 {
+		return nil
+	}
+	res, err := b.DB.Exec("UPDATE user SET Balance = Balance - ? WHERE id = ? AND Balance >= ?", amount, uid, amount)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errWalletShort
+	}
+	return nil
+}
+
+// refundWallet gives back what debitWallet took. It adds to whatever the
+// balance is now rather than writing back a balance read earlier, which would
+// undo a top-up that arrived in between.
+func (b *Bot) refundWallet(uid string, amount float64) error {
+	if amount <= 0 {
+		return nil
+	}
+	_, err := b.DB.Exec("UPDATE user SET Balance = Balance + ? WHERE id = ?", amount, uid)
+	if err != nil {
+		b.Log.Printf("could not give %s back to the wallet of %s: %v", php.NumStr(amount), uid, err)
+	}
+	return err
+}
+
+// refused builds the error for a panel that said no, after the price was
+// given back (or failed to be).
+func (b *Bot) refused(uid string, amount float64, detail string) error {
+	if err := b.refundWallet(uid, amount); err != nil {
+		detail += "\n⚠️ بازگرداندن " + php.NumStr(amount) + " تومان به کیف پول ناموفق بود، دستی بررسی کنید: " + err.Error()
+	}
+	return &panelRefusal{detail: detail}
+}
+
+// confirmRenew is the customer pressing "confirm" on a renewal. The wallet pays
+// for it when it can; when it cannot the customer is sent to pay the difference,
+// and DirectPayment finishes the renewal when that payment is approved.
 func (c *Ctx) confirmRenew(code string) bool {
 	d := c.db()
-	pm := c.b.PM
 	c.del()
 	pv := c.user.S("Processing_value")
 	inv := d.Select("invoice", "*", "username", pv)
@@ -370,7 +431,7 @@ func (c *Ctx) confirmRenew(code string) bool {
 		c.sendHTML(c.fromID, T("users.extend.error2"), nil)
 		return true
 	}
-	p := d.One("SELECT * FROM product WHERE (Location = ? OR location = '/all') AND code_product = ? LIMIT 1", inv.S("Service_location"), code)
+	p := renewalProduct(d, inv, code)
 	if p == nil {
 		c.sendHTML(c.fromID, T("users.extend.error2"), nil)
 		return true
@@ -378,37 +439,86 @@ func (c *Ctx) confirmRenew(code string) bool {
 	balance := c.user.F("Balance")
 	price := p.F("price_product")
 	if balance < price {
-		c.setUser("Processing_value", php.NumStr(price-balance))
-		c.sendHTML(c.fromID, T("users.sell.None-credit"), c.kbStepPayment())
-		c.sendHTML(c.fromID, T("users.sell.selectpayment"), c.kbBackUser())
-		c.step("get_step_payment")
-		return true
+		return c.renewNeedsPayment(inv, code, price-balance)
 	}
 	svc := inv.S("username")
-	c.setUser("Balance", php.NumStr(balance-price))
-	pm.ResetUserDataUsage(inv.S("Service_location"), pv)
-	typ := panel.S("type")
+	if err := c.b.renewService(c.fromID, inv, panel, p); err != nil {
+		if errors.Is(err, errWalletShort) {
+			// the balance fell between reading it and taking the price
+			return c.renewNeedsPayment(inv, code, c.shortBy(price))
+		}
+		c.sendHTML(c.fromID, T("users.extend.ErrorExtend"), c.kbMain())
+		for _, a := range c.adminIDs {
+			c.sendHTML(a, sprintf("Admin.Report.ErrorExtend", err.Error(), c.fromID, svc), nil)
+		}
+		return true
+	}
+	c.announceRenewal(c.fromID, c.username, inv, p)
+	return false
+}
+
+// shortBy is how much the wallet is short of price right now. It is read again
+// after an atomic debit found the balance too low, because the balance in c.user
+// is the one from the start of the update; should a top-up have landed since,
+// the whole price is asked for rather than a negative amount.
+func (c *Ctx) shortBy(price float64) float64 {
+	if m := price - c.db().Select("user", "Balance", "id", c.fromID).F("Balance"); m > 0 {
+		return m
+	}
+	return price
+}
+
+// renewNeedsPayment sends the customer to pay what the wallet is short of for
+// a renewal. Processing_value_one holds the product code until here, and
+// Processing_value the service name until the next line overwrites it with the
+// amount, so what is being paid for is written down first: the payment is
+// tagged from it, and DirectPayment renews the service when it is approved.
+func (c *Ctx) renewNeedsPayment(inv db.Row, code string, missing float64) bool {
+	c.setUser("Processing_value_tow", stateRenew)
+	c.setUser("Processing_value_one", inv.S("username")+"|"+code)
+	c.setUser("Processing_value", php.NumStr(missing))
+	c.sendHTML(c.fromID, T("users.sell.None-credit"), c.kbStepPayment())
+	c.sendHTML(c.fromID, T("users.sell.selectpayment"), c.kbBackUser())
+	c.step("get_step_payment")
+	return true
+}
+
+// renewService takes the product's price from the buyer's wallet and renews the
+// service on its panel. It needs no Telegram update, so it serves the wallet
+// button and an approved payment alike, and it says nothing to anyone: the
+// caller reports the outcome.
+//
+// On any error the buyer's balance is what it was before the call.
+func (b *Bot) renewService(buyerID string, inv, panel, p db.Row) error {
+	pm := b.PM
+	price := p.F("price_product")
+	if err := b.debitWallet(buyerID, price); err != nil {
+		return err
+	}
+	svc, location, typ := inv.S("username"), inv.S("Service_location"), panel.S("type")
+	pm.ResetUserDataUsage(location, svc)
 	if cfg, ok := renewConfig(typ, panel.S("inboundid"), p); ok {
-		res := pm.Modifyuser(pv, inv.S("Service_location"), cfg)
+		res := pm.Modifyuser(svc, location, cfg)
 		if panels.IsMitType(typ) && res.Isset("detail") {
 			// The Mit panel refused (usually: the reseller is out of traffic). The
-			// PHP bot kept the money anyway; give it back and tell the admins.
-			c.setUser("Balance", c.user.S("Balance"))
-			c.sendHTML(c.fromID, T("users.extend.ErrorExtend"), c.kbMain())
-			for _, a := range c.adminIDs {
-				c.sendHTML(a, sprintf("Admin.Report.ErrorExtend", res.S("detail"), c.fromID, svc), nil)
-			}
-			return true
+			// PHP bot kept the money anyway; give it back.
+			return b.refused(buyerID, price, res.S("detail"))
 		}
 	} else if typ == "wgdashboard" {
-		c.renewWG(svc, inv.S("Service_location"), p)
+		b.renewWG(svc, location, p)
 	}
+	b.DB.Update("invoice", "Status", "active", "id_invoice", inv.S("id_invoice"))
+	return nil
+}
+
+// announceRenewal tells the buyer the renewal is done and the report channel
+// about it. buyerName is the buyer's Telegram username.
+func (c *Ctx) announceRenewal(buyerID, buyerName string, inv, p db.Row) {
+	svc := inv.S("username")
 	k := ik(row(cb(T("users.status.backlist"), "backorder")), row(cb(T("users.status.backservice"), "product_"+svc)))
-	balanceNow := nfs(d.Select("user", "Balance", "id", c.fromID).S("Balance"))
-	d.Update("invoice", "Status", "active", "id_invoice", inv.S("id_invoice"))
-	c.sendHTML(c.fromID, T("users.extend.thanks"), k)
-	c.report(sprintf("Admin.Report.extend", c.fromID, c.username, p.S("name_product"), nfs(p.S("price_product")), svc, balanceNow, inv.S("Service_location")))
-	return false
+	balanceNow := nfs(c.db().Select("user", "Balance", "id", buyerID).S("Balance"))
+	c.sendHTML(buyerID, T("users.extend.thanks"), k)
+	c.report(sprintf("Admin.Report.extend", buyerID, buyerName, p.S("name_product"), nfs(p.S("price_product")), svc, balanceNow, inv.S("Service_location")))
 }
 
 func jobIndex(jobs []any, field string) int {
@@ -420,8 +530,8 @@ func jobIndex(jobs []any, field string) int {
 	return len(jobs)
 }
 
-func (c *Ctx) renewWG(svc, location string, p db.Row) {
-	pm := c.b.PM
+func (b *Bot) renewWG(svc, location string, p db.Row) {
+	pm := b.PM
 	pm.WGAllowAccess(location, svc)
 	u := pm.WGGetUser(svc, location)
 	jobs, _ := u["jobs"].([]any)
@@ -442,9 +552,11 @@ func (c *Ctx) renewWG(svc, location string, p db.Row) {
 	pm.WGSetJob(location, "total_data", p.S("Volume_constraint"), id)
 }
 
+// confirmExtraVolume is the customer pressing "confirm" on an extra-volume
+// purchase; like confirmRenew it sends them to pay the difference when the
+// wallet is short.
 func (c *Ctx) confirmExtraVolume(volumeS string) bool {
 	d := c.db()
-	pm := c.b.PM
 	volume := php.Floatval(volumeS)
 	priceExtra := c.setting.F("Extra_volume") * volume
 	c.edit(c.textCallback, ik())
@@ -462,17 +574,62 @@ func (c *Ctx) confirmExtraVolume(volumeS string) bool {
 	balance := c.user.F("Balance")
 	priced := php.Intval(c.setting.S("Extra_volume")) != 0
 	if balance < priceExtra && priced {
-		c.setUser("Processing_value", php.NumStr(priceExtra-balance))
-		c.sendHTML(c.fromID, T("users.sell.None-credit"), c.kbStepPayment())
-		c.step("get_step_payment")
+		return c.extraNeedsPayment(inv, volume, priceExtra-balance)
+	}
+	if err := c.b.addExtraVolume(c.fromID, inv, panel, c.setting, volume); err != nil {
+		if errors.Is(err, errWalletShort) {
+			// the balance fell between reading it and taking the price
+			return c.extraNeedsPayment(inv, volume, c.shortBy(priceExtra))
+		}
+		c.sendHTML(c.fromID, T("users.Extra_volume.ErrorExtra"), c.kbMain())
+		for _, a := range c.adminIDs {
+			c.sendHTML(a, sprintf("Admin.Report.ErrorExtraVolume", err.Error(), c.fromID, inv.S("username")), nil)
+		}
 		return true
 	}
-	if priced {
-		c.setUser("Balance", php.NumStr(balance-priceExtra))
+	c.announceExtraVolume(c.fromID, inv.S("username"), volumeS, priceExtra)
+	return false
+}
+
+// extraNeedsPayment is renewNeedsPayment for extra volume: the service and the
+// GB are written down before Processing_value becomes the amount to pay.
+func (c *Ctx) extraNeedsPayment(inv db.Row, volume, missing float64) bool {
+	c.setUser("Processing_value_tow", stateExtraVolume)
+	c.setUser("Processing_value_one", inv.S("username")+"|"+php.NumStr(volume))
+	c.setUser("Processing_value", php.NumStr(missing))
+	c.sendHTML(c.fromID, T("users.sell.None-credit"), c.kbStepPayment())
+	c.step("get_step_payment")
+	return true
+}
+
+// addExtraVolume takes the price of gb gigabytes (at setting's Extra_volume
+// rate) from the buyer's wallet and adds them to the service on its panel. Like
+// renewService it needs no Telegram update and says nothing to anyone, and on
+// any error the buyer's balance is what it was before the call.
+func (b *Bot) addExtraVolume(buyerID string, inv, panel, setting db.Row, gb float64) error {
+	pm := b.PM
+	extra := setting.F("Extra_volume")
+	price := extra * gb
+	priced := php.Intval(setting.S("Extra_volume")) != 0
+	svc, location := inv.S("username"), inv.S("Service_location")
+	// Read the service before taking any money: the new limit is the current
+	// one plus the extra, so a failed read (data_limit 0) would cut the
+	// customer's volume down to just the extra, and an unlimited service
+	// (data_limit 0 too) would become a capped one.
+	out := pm.DataUser(panel.S("name_panel"), svc)
+	if out.S("status") == "Unsuccessful" {
+		return fmt.Errorf("the panel could not read the service: %v", out["msg"])
 	}
-	out := pm.DataUser(panel.S("name_panel"), pv)
+	if panel.S("type") != "wgdashboard" && out.F("data_limit") <= 0 {
+		return errors.New("the service has unlimited volume; extra volume would cap it")
+	}
+	if priced {
+		if err := b.debitWallet(buyerID, price); err != nil {
+			return err
+		}
+	}
 	gib := math.Pow(1024, 3)
-	dataLimit := out.F("data_limit") + volume*gib
+	dataLimit := out.F("data_limit") + gb*gib
 	var cfg map[string]any
 	switch panel.S("type") {
 	case "marzban", "mit", "nexra", "marzneshin":
@@ -486,39 +643,39 @@ func (c *Ctx) confirmExtraVolume(volumeS string) bool {
 	case "s_ui":
 		cfg = map[string]any{"volume": jsonNum(dataLimit)}
 	case "wgdashboard":
-		extra := c.setting.F("Extra_volume")
-		gb := out.F("data_limit") / gib
+		total := out.F("data_limit") / gib
 		if extra != 0 {
-			gb += volume / extra
+			total += gb / extra
 		} else {
-			gb += volume // PHP divided by zero here and crashed
+			total += gb // PHP divided by zero here and crashed
 		}
-		u := pm.WGGetUser(inv.S("username"), inv.S("Service_location"))
+		u := pm.WGGetUser(svc, location)
 		jobs, _ := u["jobs"].([]any)
 		i := jobIndex(jobs, "total_data")
-		pm.WGAllowAccess(inv.S("Service_location"), inv.S("username"))
+		pm.WGAllowAccess(location, svc)
 		id, _ := u["id"].(string)
 		if i < len(jobs) {
-			pm.WGDeleteJob(inv.S("Service_location"), map[string]any{"Job": jobs[i]})
+			pm.WGDeleteJob(location, map[string]any{"Job": jobs[i]})
 		} else {
-			pm.WGResetData(id, inv.S("Service_location"))
+			pm.WGResetData(id, location)
 		}
-		pm.WGSetJob(inv.S("Service_location"), "total_data", php.FloatToString(gb), id)
+		pm.WGSetJob(location, "total_data", php.FloatToString(total), id)
 	}
-	res := pm.Modifyuser(inv.S("username"), panel.S("name_panel"), cfg)
+	res := pm.Modifyuser(svc, panel.S("name_panel"), cfg)
 	if panels.IsMitType(panel.S("type")) && res.Isset("detail") {
 		if priced {
-			c.setUser("Balance", c.user.S("Balance"))
+			return b.refused(buyerID, price, res.S("detail"))
 		}
-		c.sendHTML(c.fromID, T("users.Extra_volume.ErrorExtra"), c.kbMain())
-		for _, a := range c.adminIDs {
-			c.sendHTML(a, sprintf("Admin.Report.ErrorExtraVolume", res.S("detail"), c.fromID, inv.S("username")), nil)
-		}
-		return true
+		return &panelRefusal{detail: res.S("detail")}
 	}
-	c.sendHTML(c.fromID, T("users.Extra_volume.extraadded"), ik(row(cb(T("users.status.backservice"), "product_"+pv))))
-	c.report(sprintf("Admin.Report.Extra_volume", c.fromID, volumeS, nf(priceExtra)))
-	return false
+	return nil
+}
+
+// announceExtraVolume tells the buyer the volume was added and the report
+// channel about it. volumeS is the GB as the customer typed them.
+func (c *Ctx) announceExtraVolume(buyerID, svc, volumeS string, price float64) {
+	c.sendHTML(buyerID, T("users.Extra_volume.extraadded"), ik(row(cb(T("users.status.backservice"), "product_"+svc))))
+	c.report(sprintf("Admin.Report.Extra_volume", buyerID, volumeS, nf(price)))
 }
 
 // jsonNum keeps whole numbers integral in JSON like PHP's json_encode.

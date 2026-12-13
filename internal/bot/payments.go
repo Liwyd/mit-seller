@@ -106,7 +106,9 @@ func (b *Bot) paymentStatus(id string) jmap {
 
 // DirectPayment is functions.php DirectPayment(): credits a confirmed
 // payment, or — when the payment was for a pending purchase — creates and
-// delivers that service. ctx may be nil (cron, autopay, payment callbacks).
+// delivers that service. A payment tagged for a renewal or an extra-volume
+// purchase is credited to the wallet and then spent on that, see
+// serveAfterPayment. ctx may be nil (cron, autopay, payment callbacks).
 //
 // The bool is whether the money or the service actually moved. It is the
 // only thing callers may mark a payment paid on: reporting success when the
@@ -204,10 +206,103 @@ func (b *Bot) DirectPayment(orderID string, ctx *Ctx) (applied bool) {
 	if rep.S("Payment_Method") == "cart to cart" && c.callbackQueryID != "" {
 		b.TG.AnswerCallback(c.callbackQueryID, T("users.moeny.acceptedcart"), true)
 	}
+	if len(parts) == 3 && (parts[0] == tagRenew || parts[0] == tagExtraVolume) {
+		// The money is in the wallet and the receipt is paid, whatever happens
+		// next: a failure below leaves it there for the customer to spend, so
+		// the payment counts as applied either way.
+		b.serveAfterPayment(c, rep, buyer, parts[0], parts[1], parts[2])
+		return true
+	}
 	if r := c.sendHTML(rep.S("id_user"), sprintf("users.moeny.Charged.", php.NumberFormat(rep.F("price"), 0), rep.S("id_order")), nil); !r.OK {
 		b.Log.Printf("payment %s: charged %s but the confirmation failed for chat %s: %s", orderID, rep.S("price"), rep.S("id_user"), r.Description)
 	}
 	return true
+}
+
+// serveAfterPayment spends a payment that was made to renew a service or buy
+// extra volume, now that the payment has been credited to the buyer's wallet.
+//
+// It runs the same renewal or extra-volume purchase the wallet button does, at
+// today's price: the amount paid is only what the wallet was short by when the
+// customer started, and a product's price (or the Extra_volume rate) may have
+// changed since. The invoice must still be the buyer's, the panel and the
+// product must still exist, and the wallet must still cover the price.
+//
+// When anything is wrong the money simply stays in the wallet. The customer is
+// told it is there and can try again from the wallet, and the admins are told
+// why. renewService and addExtraVolume give the price back when the panel
+// refuses, but only a Mit panel says so; the other panel types are not asked
+// whether they accepted the change, as in the wallet button.
+func (b *Bot) serveAfterPayment(c *Ctx, rep, buyer db.Row, kind, svc, arg string) {
+	uid := rep.S("id_user")
+	var err error
+	failed, adminFailed := "users.moeny.renew_failed_wallet", "users.moeny.renew_failed_admin"
+	if kind == tagRenew {
+		err = b.renewAfterPayment(c, uid, buyer.S("username"), svc, arg)
+	} else {
+		failed, adminFailed = "users.moeny.extra_failed_wallet", "users.moeny.extra_failed_admin"
+		err = b.extraVolumeAfterPayment(c, uid, svc, arg)
+	}
+	if err == nil {
+		return
+	}
+	b.Log.Printf("payment %s: %s paid by %s sits in the wallet, %s of %s did not happen: %v", rep.S("id_order"), rep.S("price"), uid, kind, svc, err)
+	paid := php.NumberFormat(rep.F("price"), 0)
+	if r := c.sendHTML(uid, sprintf(failed, paid), nil); !r.OK {
+		b.Log.Printf("payment %s: could not tell chat %s that the money is in the wallet: %s", rep.S("id_order"), uid, r.Description)
+	}
+	msg := sprintf(adminFailed, escapeHTML(err.Error()), uid, escapeHTML(svc), paid, rep.S("id_order"))
+	for _, a := range b.DB.AdminIDs() {
+		if r := c.sendHTML(a, msg, nil); !r.OK {
+			b.Log.Printf("payment %s: could not tell admin %s: %s", rep.S("id_order"), a, r.Description)
+		}
+	}
+}
+
+// renewAfterPayment renews svc for the buyer with the product code, and tells
+// the buyer and the report channel as the wallet button would.
+func (b *Bot) renewAfterPayment(c *Ctx, uid, buyerName, svc, code string) error {
+	d := b.DB
+	inv := ownedService(d, svc, uid)
+	if inv == nil {
+		return errServiceGone
+	}
+	panel := d.Select("marzban_panel", "*", "name_panel", inv.S("Service_location"))
+	if panel == nil {
+		return errPanelGone
+	}
+	p := renewalProduct(d, inv, code)
+	if p == nil {
+		return errProductGone
+	}
+	if err := b.renewService(uid, inv, panel, p); err != nil {
+		return err
+	}
+	c.announceRenewal(uid, buyerName, inv, p)
+	return nil
+}
+
+// extraVolumeAfterPayment adds gbS gigabytes to svc for the buyer, and tells
+// the buyer and the report channel as the wallet button would.
+func (b *Bot) extraVolumeAfterPayment(c *Ctx, uid, svc, gbS string) error {
+	gb, ok := wholeGB(gbS)
+	if !ok {
+		return errBadVolume
+	}
+	d := b.DB
+	inv := ownedService(d, svc, uid)
+	if inv == nil {
+		return errServiceGone
+	}
+	panel := d.Select("marzban_panel", "*", "name_panel", inv.S("Service_location"))
+	if panel == nil {
+		return errPanelGone
+	}
+	if err := b.addExtraVolume(uid, inv, panel, c.setting, gb); err != nil {
+		return err
+	}
+	c.announceExtraVolume(uid, inv.S("username"), gbS, c.setting.F("Extra_volume")*gb)
+	return nil
 }
 
 // TellDeliverFailed reports a payment whose money arrived but whose service

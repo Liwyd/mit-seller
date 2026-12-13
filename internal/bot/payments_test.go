@@ -80,8 +80,8 @@ func TestPurchaseTagOnlyNamesAnUnpaidInvoice(t *testing.T) {
 				mock.ExpectQuery("SELECT .* FROM invoice WHERE username").WithArgs(tc.one, "42").WillReturnRows(rows)
 			}
 			user := db.Row{"Processing_value_tow": {S: tc.tow}, "Processing_value_one": {S: tc.one}}
-			if got := purchaseTag(d, user, "42", tc.one); got != tc.want {
-				t.Errorf("purchaseTag = %q, want %q", got, tc.want)
+			if got := paymentTag(d, user, "42"); got != tc.want {
+				t.Errorf("paymentTag = %q, want %q", got, tc.want)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)

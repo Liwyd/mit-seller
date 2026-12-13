@@ -210,7 +210,7 @@ func (b *Bot) autopayConfirm(order db.Row, smsID int64) (map[string]any, bool) {
 		// of buying (not just topping up), finish that purchase, as the
 		// receipt would have.
 		u := d.Select("user", "*", "id", order.S("id_user"))
-		tag := purchaseTag(d, u, order.S("id_user"), u.S("Processing_value_one"))
+		tag := paymentTag(d, u, order.S("id_user"))
 		d.Exec("INSERT INTO Payment_report (id_user, id_order, time, price, payment_Status, Payment_Method, invoice) VALUES (?, ?, ?, ?, 'waiting', 'cart to cart', ?)",
 			order.S("id_user"), idOrder, php.DateNow("Y/m/d H:i:s"), order.S("amount"), tag)
 		d.Exec("UPDATE autopay_order SET id_order = ? WHERE id = ?", idOrder, order.S("id"))
@@ -364,10 +364,7 @@ func (b *Bot) approveAutopayOrder(id string) PaymentOutcome {
 	idOrder := order.S("id_order")
 	if idOrder == "" {
 		idOrder = randHex(5)
-		tag := "0|0"
-		if u := d.Select("user", "*", "id", order.S("id_user")); u.Has() && u.S("Processing_value_tow") == "getconfigafterpay" {
-			tag = "getconfigafterpay|" + u.S("Processing_value_one")
-		}
+		tag := paymentTag(d, d.Select("user", "*", "id", order.S("id_user")), order.S("id_user"))
 		d.Exec("INSERT INTO Payment_report (id_user, id_order, time, price, payment_Status, Payment_Method, invoice) VALUES (?, ?, ?, ?, 'waiting', 'cart to cart', ?)",
 			order.S("id_user"), idOrder, php.DateNow("Y/m/d H:i:s"), order.S("amount"), tag)
 		b.AutopayAttach(order.S("id"), idOrder)
